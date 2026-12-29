@@ -71,8 +71,7 @@ function emitLog(tag, msg, jobId = null) {
   const entry = { ts, tag, msg, jobId, at: Date.now() };
   liveLogBuffer.push(entry);
   if (liveLogBuffer.length > MAX_LOG_BUFFER) liveLogBuffer.shift();
-  const line = `[${ts}] [${tag}] ${msg}`;
-  process.stdout.write(`${line}\n`);
+  process.stdout.write(`[${ts}] [${tag}] ${msg}\n`);
   logBus.emit("log", entry);
 }
 
@@ -433,12 +432,8 @@ async function waitForLinkAndOllama(jobId) {
     const job = jobs.get(jobId);
     if (!job || job.status === "cancelled") throw new Error("Job cancelled");
 
-    const net = await checkInternetVpnSafe();
-    if (net.ok) {
-      consecutiveNetFails = 0;
-    } else {
-      consecutiveNetFails += 1;
-    }
+    const netRes = await checkInternetVpnSafe();
+    consecutiveNetFails = netRes.ok ? 0 : consecutiveNetFails + 1;
 
     const netDead = REQUIRE_INTERNET && consecutiveNetFails >= 3;
     let ollamaOk = false;
@@ -868,8 +863,8 @@ app.get("/health", async (_req, res) => {
     const r = await fetch(`${OLLAMA_URL}/api/tags`);
     ollamaOk = r.ok;
   } catch (_) {}
-  const net = await checkInternetVpnSafe();
-  res.json({ ok: true, ollamaOk, internetOk: net.ok, port: PORT, jobs: jobs.size });
+  const netRes = await checkInternetVpnSafe();
+  res.json({ ok: true, ollamaOk, internetOk: netRes.ok, port: PORT, jobs: jobs.size });
 });
 
 app.get("/state", (_req, res) => res.json({ ok: true, settings: savedSettings }));
@@ -927,7 +922,7 @@ app.post("/scan-game", (req, res) => {
 
 app.post("/generate", async (req, res) => {
   const body = req.body || {};
-  if (body.pin && String(body.pin) !== PIN) return res.status(401).json({ ok: false, error: "Invalid PIN" });
+  if (body.pin && String(req.body.pin) !== PIN) return res.status(401).json({ ok: false, error: "Invalid PIN" });
 
   const prompt = String(body.prompt || "");
   const model = body.model || savedSettings.localModel || "qwen2.5-coder:1.5b";
@@ -1018,4 +1013,20 @@ process.on("uncaughtException", (err) => {
 });
 
 process.on("unhandledRejection", (err) => {
-  emitLog("
+  emitLog("FATAL", `unhandledRejection: ${err && err.stack ? err.stack : err}`);
+});
+
+process.on("SIGINT", () => {
+  for (const id of jobControllers.keys()) abortActiveOllama(id);
+  persistStateNow();
+  process.exit(0);
+});
+
+const server = app.listen(PORT, "127.0.0.1", () => {
+  emitLog("SERVER", `AMRORO AI Pro Server running on http://127.0.0.1:${PORT}`);
+  emitLog("SERVER", `State file: ${STATE_FILE} | Loaded jobs: ${jobs.size}`);
+});
+
+server.on("error", (err) => {
+  emitLog("SERVER ERROR", `${err.code || ""} ${err.message}`);
+});
