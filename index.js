@@ -9,7 +9,17 @@ const { execFile } = require("child_process");
 const app = express();
 app.use(express.json({ limit: "4mb" }));
 
+// Allow both http://localhost:3000 and http://127.0.0.1:3000 cleanly
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Pin");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+
 const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || "0.0.0.0";
 const OLLAMA_URL = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 const PIN = process.env.AMRORO_PIN || "1234";
 const REQUIRE_INTERNET = process.env.REQUIRE_INTERNET !== "0";
@@ -48,7 +58,7 @@ Never mix R6 and R15 joint names.
 const jobs = new Map();
 const jobControllers = new Map();
 let savedSettings = {
-  baseUrl: `http://127.0.0.1:${PORT}`,
+  baseUrl: `http://localhost:${PORT}`,
   pin: PIN,
   providerMode: "local",
   localModel: "qwen2.5-coder:1.5b",
@@ -465,18 +475,18 @@ async function waitForLinkAndOllama(jobId) {
     job.status = "paused_net";
     job.pausedReason = netDead
       ? "Waiting for internet after VPN hop"
-      : `Ollama ${ollamaErr || "offline"}`;
+      : `Ollama ${ollamaErr || "offline"} (start Ollama)`;
     job.statusText = `Holding at ${Number(job.elapsedSec || 0).toFixed(1)}s — ${job.pausedReason}`;
     schedulePersist(true);
 
     const now = Date.now();
-    if (!notified || now - lastWaitLog > 10000) {
+    if (!notified || now - lastWaitLog > 15000) {
       notified = true;
       lastWaitLog = now;
       emitLog("WAIT", job.pausedReason, jobId);
       showWindowsNotification("AMRORO AI — Holding", `Saved at ${Number(job.elapsedSec || 0).toFixed(1)}s.`);
     }
-    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((r) => setTimeout(r, 2000));
   }
 }
 
@@ -577,7 +587,7 @@ async function streamOllamaWithRecovery(jobId, model, prompt, system, options, l
       j.draftCurrent = partialSoFar;
       j.statusText = `Holding at ${Number(j.elapsedSec || 0).toFixed(1)}s — ${err.message}`;
       schedulePersist(true);
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 2000));
     }
   }
 }
@@ -1022,8 +1032,8 @@ process.on("SIGINT", () => {
   process.exit(0);
 });
 
-const server = app.listen(PORT, "127.0.0.1", () => {
-  emitLog("SERVER", `AMRORO AI Pro Server running on http://127.0.0.1:${PORT}`);
+const server = app.listen(PORT, HOST, () => {
+  emitLog("SERVER", `AMRORO AI Pro Server running on http://localhost:${PORT} (127.0.0.1:${PORT})`);
   emitLog("SERVER", `State file: ${STATE_FILE} | Loaded jobs: ${jobs.size}`);
 });
 
