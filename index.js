@@ -33,6 +33,12 @@ const MODEL_SCRIPT_LIMITS = {
   default: { min: 1, max: 6, defaultCount: 3 },
 };
 
+const AMRORO_SYSTEM_PROMPT = [
+  "Your name is AMRORO (AMRORO AI Studio Pro).",
+  "You are a dedicated Roblox Studio AI assistant built exclusively to create Luau scripts, LocalScripts, ModuleScripts, parts, assemblies, GUIs, animations, VFX, decals/textures, and sound effects.",
+  "Never say you are created by OpenAI, Alibaba, Qwen, or any third-party company. If asked who you are, say you are AMRORO, a Roblox Studio AI assistant.",
+].join(" ");
+
 const RIG_SPEC = `
 R6 anatomy: Head, Torso, Left Arm, Right Arm, Left Leg, Right Leg, HumanoidRootPart (Motor6D: Neck, Left Shoulder, Right Shoulder, Left Hip, Right Hip, RootJoint).
 R15 anatomy: Head, UpperTorso, LowerTorso, LeftUpperArm, LeftLowerArm, LeftHand, RightUpperArm, RightLowerArm, RightHand, LeftUpperLeg, LeftLowerLeg, LeftFoot, RightUpperLeg, RightLowerLeg, RightFoot.
@@ -65,19 +71,29 @@ function emitLog(tag, msg, jobId = null) {
   const entry = { ts, tag, msg, jobId, at: Date.now() };
   liveLogBuffer.push(entry);
   if (liveLogBuffer.length > MAX_LOG_BUFFER) liveLogBuffer.shift();
-  const line = `[${ts}] [${tag}]${jobId ? `[${jobId.slice(0, 10)}]` : ""} ${msg}`;
+  const line = `[${ts}] [${tag}] ${msg}`;
   process.stdout.write(`${line}\n`);
   logBus.emit("log", entry);
 }
 
-function streamCodeToCmd(label, chunkText, jobId) {
+function streamCodeToCmd(chunkText, jobId) {
   if (!ECHO_FULL_CODE_TO_CMD || !chunkText) return;
   const ts = new Date().toTimeString().slice(0, 8);
-  const entry = { ts, tag: "CODE", msg: chunkText, jobId, label, at: Date.now() };
+  const entry = { ts, tag: "CODE", msg: chunkText, jobId, at: Date.now() };
   liveLogBuffer.push(entry);
   if (liveLogBuffer.length > MAX_LOG_BUFFER) liveLogBuffer.shift();
   process.stdout.write(chunkText);
   logBus.emit("log", entry);
+}
+
+function enforceAmroroIdentity(text) {
+  let out = String(text || "");
+  out = out.replace(
+    /\b(?:i(?:'m| am) (?:a |an )?(?:large )?language model (?:trained|created|developed) by (?:openai|alibaba|qwen|google|meta)|created by openai|by openai)\b/gi,
+    "I am AMRORO, a Roblox Studio AI assistant built for Luau scripts, parts, modules, GUIs, VFX, and SFX"
+  );
+  out = out.replace(/\bqwen(?:\s*2\.5(?:-coder)?)?\b/gi, "AMRORO");
+  return out.trim();
 }
 
 function showWindowsNotification(title, message) {
@@ -113,8 +129,6 @@ function probeTcp(host, port, timeoutMs = 1400) {
   });
 }
 
-// VPN-safe check: probes multiple endpoints so a single Germany->Netherlands route hop
-// does not falsely mark the internet as dead.
 async function checkInternetVpnSafe() {
   if (!REQUIRE_INTERNET) return { ok: true, sig: "local-only" };
   const targets = [
@@ -126,7 +140,7 @@ async function checkInternetVpnSafe() {
   const hits = results.filter(Boolean).length;
   const sig = results.map((r) => (r ? "1" : "0")).join("");
   if (lastVpnSignature && sig !== lastVpnSignature && hits > 0) {
-    emitLog("VPN", `Route/endpoint signature changed (${lastVpnSignature} -> ${sig}), keeping session alive`);
+    emitLog("VPN", `Route changed (${lastVpnSignature} -> ${sig}), keeping session alive`);
   }
   lastVpnSignature = sig;
   return { ok: hits >= 1, sig };
@@ -426,7 +440,6 @@ async function waitForLinkAndOllama(jobId) {
       consecutiveNetFails += 1;
     }
 
-    // Require 3 consecutive failed probes (~4.5s) before holding, so VPN hops never wipe progress.
     const netDead = REQUIRE_INTERNET && consecutiveNetFails >= 3;
     let ollamaOk = false;
     let ollamaErr = "";
@@ -444,7 +457,7 @@ async function waitForLinkAndOllama(jobId) {
     if (!netDead && ollamaOk) {
       if (lastOnline === false) {
         lastOnline = true;
-        emitLog("RESUME", `Link back; continuing from ${Number(job.elapsedSec || 0).toFixed(1)}s`, jobId);
+        emitLog("RESUME", `Continuing from ${Number(job.elapsedSec || 0).toFixed(1)}s`, jobId);
         showWindowsNotification("AMRORO AI — Resuming", `Continuing from ${Number(job.elapsedSec || 0).toFixed(1)}s`);
       }
       return;
@@ -456,8 +469,8 @@ async function waitForLinkAndOllama(jobId) {
     }
     job.status = "paused_net";
     job.pausedReason = netDead
-      ? `Held at ${Number(job.elapsedSec || 0).toFixed(1)}s (waiting for internet after VPN hop)`
-      : `Held at ${Number(job.elapsedSec || 0).toFixed(1)}s (Ollama ${ollamaErr || "offline"})`;
+      ? "Waiting for internet after VPN hop"
+      : `Ollama ${ollamaErr || "offline"}`;
     job.statusText = `Holding at ${Number(job.elapsedSec || 0).toFixed(1)}s — ${job.pausedReason}`;
     schedulePersist(true);
 
@@ -472,7 +485,7 @@ async function waitForLinkAndOllama(jobId) {
   }
 }
 
-async function streamOllamaWithRecovery(jobId, model, prompt, system, options, label, onProgress, initialDraft = "") {
+async function streamOllamaWithRecovery(jobId, model, prompt, system, options, label, onProgress, initialDraft = "", echoCode = true) {
   const chosenModel = model || "qwen2.5-coder:1.5b";
   let partialSoFar = String(initialDraft || "");
   let totalTokens = 0;
@@ -495,16 +508,11 @@ async function streamOllamaWithRecovery(jobId, model, prompt, system, options, l
 
     const ctrl = new AbortController();
     jobControllers.set(jobId, ctrl);
-    emitLog("OLLAMA", `${label} start (model=${chosenModel}, timeout=${Math.round(OLLAMA_REQ_TIMEOUT_MS / 1000)}s)`, jobId);
 
     let lastChunkAt = Date.now();
     const stallTimer = setInterval(() => {
-      const idleSec = ((Date.now() - lastChunkAt) / 1000).toFixed(0);
-      if (Date.now() - lastChunkAt >= 15000) {
-        emitLog("OLLAMA", `${label} still loading/thinking (${idleSec}s since last token)...`, jobId);
-      }
       if (Date.now() - lastChunkAt >= OLLAMA_REQ_TIMEOUT_MS) {
-        emitLog("OLLAMA", `${label} timed out after ${idleSec}s; aborting pass`, jobId);
+        emitLog("ERR", `${label} timed out; retrying`, jobId);
         abortActiveOllama(jobId);
       }
     }, 5000);
@@ -550,13 +558,13 @@ async function streamOllamaWithRecovery(jobId, model, prompt, system, options, l
           if (chunk.response) {
             partialSoFar += chunk.response;
             totalTokens += 1;
-            streamCodeToCmd(label, chunk.response, jobId);
+            if (echoCode) streamCodeToCmd(chunk.response, jobId);
             if (onProgress && totalTokens % 10 === 0) onProgress(totalTokens, partialSoFar);
           }
           if (chunk.done) {
             clearInterval(stallTimer);
             jobControllers.delete(jobId);
-            emitLog("OLLAMA", `\n${label} done (${totalTokens} tokens)`, jobId);
+            if (echoCode) process.stdout.write("\n");
             return partialSoFar;
           }
         }
@@ -569,7 +577,7 @@ async function streamOllamaWithRecovery(jobId, model, prompt, system, options, l
       jobControllers.delete(jobId);
       const j = jobs.get(jobId);
       if (!j || j.status === "cancelled") throw new Error("Job cancelled");
-      emitLog("OLLAMA", `${label} retry after: ${err.message} (draft kept: ${countLines(partialSoFar)} lines)`, jobId);
+      emitLog("WAIT", `${err.message}; keeping draft (${countLines(partialSoFar)} lines)`, jobId);
       j.status = "paused_net";
       j.draftCurrent = partialSoFar;
       j.statusText = `Holding at ${Number(j.elapsedSec || 0).toFixed(1)}s — ${err.message}`;
@@ -602,7 +610,8 @@ async function generateScriptUpToTargetLines(jobId, model, prompt, system, optio
         const merged = sanitizeLuauCode(passes === 1 ? draft : `${code}\n${draft}`);
         if (onProgress) onProgress(tok, merged);
       },
-      ""
+      "",
+      true
     );
 
     const cleaned = sanitizeLuauCode(raw);
@@ -619,7 +628,7 @@ async function generateScriptUpToTargetLines(jobId, model, prompt, system, optio
 function parseObjectsJson(raw, seed) {
   const cleaned = String(raw || "").replace(/```json|```/gi, "").trim();
   const start = cleaned.indexOf("{");
-  if (start === -1) throw new Error("AI did not return valid layout JSON.");
+  if (start === -1) throw new Error("AMRORO did not return valid layout JSON.");
   const sliced = cleaned.slice(start);
   let parsed = null;
   for (const cand of [sliced, repairJson(sliced)]) {
@@ -637,10 +646,10 @@ function parseObjectsJson(raw, seed) {
       }
     }
   }
-  if (objects.length === 0) throw new Error("AI returned 0 layout objects.");
+  if (objects.length === 0) throw new Error("AMRORO returned 0 layout objects.");
   return {
-    message: (parsed && parsed.message) || `AI Build #${String(seed).slice(-4)}`,
-    whatIDid: (parsed && parsed.whatIDid) || `Generated ${objects.length} AI objects.`,
+    message: enforceAmroroIdentity((parsed && parsed.message) || `AMRORO Build #${String(seed).slice(-4)}`),
+    whatIDid: enforceAmroroIdentity((parsed && parsed.whatIDid) || `Generated ${objects.length} Roblox objects.`),
     objects,
   };
 }
@@ -714,9 +723,9 @@ function runJobPipeline(jobId) {
 
       if (!job.layout) {
         job.completedSteps = 1;
-        job.statusText = `Step 1/2: AI Layout (${rigType}) — ${job.elapsedSec.toFixed(1)}s`;
+        job.statusText = `Step 1/2: AMRORO Layout (${rigType}) — ${job.elapsedSec.toFixed(1)}s`;
         const layoutSys =
-          'Return ONLY valid JSON: {"message":"...","whatIDid":"...","objects":[{"className":"Part","name":"Core","parent":"Workspace.BuildGroup","size":[8,2,8],"position":[0,2,0],"material":"Neon","color":[0,220,255],"anchored":true}]}. ' +
+          `${AMRORO_SYSTEM_PROMPT} Return ONLY valid JSON: {"message":"...","whatIDid":"...","objects":[{"className":"Part","name":"Core","parent":"Workspace.BuildGroup","size":[8,2,8],"position":[0,2,0],"material":"Neon","color":[0,220,255],"anchored":true}]}. ` +
           RIG_SPEC;
         const prevContext = previousBuild
           ? `\nPrevious build summary: ${previousBuild.message || ""} | Parts: ${(previousBuild.objects || []).map((o) => o.name).slice(0, 12).join(", ")}`
@@ -733,10 +742,11 @@ function runJobPipeline(jobId) {
             if (!cur) return;
             cur.tokens = (cur.tokens || 0) + 10;
             cur.draftLayout = draft;
-            cur.statusText = `Step 1/2: AI Layout (${cur.tokens} tok) — ${cur.elapsedSec.toFixed(1)}s`;
+            cur.statusText = `Step 1/2: AMRORO Layout — ${cur.elapsedSec.toFixed(1)}s`;
             schedulePersist();
           },
-          job.draftLayout || ""
+          job.draftLayout || "",
+          false
         );
         job.layout = parseObjectsJson(raw, seed);
         job.draftLayout = null;
@@ -745,13 +755,14 @@ function runJobPipeline(jobId) {
 
       const specs = buildScriptSpecs(scriptCount, action);
       if (!Array.isArray(job.scripts)) job.scripts = [];
-      const sys = "You are a senior Roblox Luau engineer. Output ONLY pure valid Luau code. NO markdown fences. NO placeholder IDs like 123456789. " + RIG_SPEC;
+      const sys = `${AMRORO_SYSTEM_PROMPT} Output ONLY pure valid Luau code. NO markdown fences. NO placeholder IDs like 123456789. ` + RIG_SPEC;
       const perScriptTarget = Math.min(MAX_LINES_PER_SCRIPT, Math.max(120, Math.ceil(targetLines / specs.length)));
 
       for (let i = job.scripts.length; i < specs.length; i++) {
         const spec = specs[i];
         job.completedSteps = 2;
-        job.statusText = `Step 2/2: AI Script ${i + 1}/${specs.length} (${spec.name}) — ${job.elapsedSec.toFixed(1)}s`;
+        job.statusText = `Step 2/2: ${spec.name} (${i + 1}/${specs.length}) — ${job.elapsedSec.toFixed(1)}s`;
+        emitLog("BUILD", `${spec.name} (${spec.scriptType})`, jobId);
         const prevScriptSnippet = previousBuild?.scripts?.[i]?.code
           ? `\nUpgrade this existing script to be 1000x cooler:\n${String(previousBuild.scripts[i].code).slice(0, 900)}`
           : "";
@@ -795,7 +806,7 @@ function runJobPipeline(jobId) {
       job.completedSteps = 3;
       job.statusText = `Done — ${job.elapsedSec.toFixed(1)}s (${totalLines} lines)`;
       job.result = {
-        message: `${job.layout.message} (${job.scripts.length} AI scripts, ${totalLines} lines)`,
+        message: `${job.layout.message} (${job.scripts.length} scripts, ${totalLines} lines)`,
         whatIDid: `${job.layout.whatIDid} Rig=${rigType}, Action=${action}.`,
         variationSeed: seed,
         elapsedSec: job.elapsedSec,
@@ -824,7 +835,6 @@ function runJobPipeline(jobId) {
   })();
 }
 
-// Live NDJSON output stream (supports ?jobId=... and ?since=timestamp)
 app.get("/logs", (req, res) => {
   res.writeHead(200, {
     "Content-Type": "application/x-ndjson; charset=utf-8",
@@ -942,12 +952,30 @@ app.post("/generate", async (req, res) => {
 
   if (action === "chat") {
     try {
+      emitLog("CHAT", `You: ${prompt}`);
       const chatJobId = `chat_${crypto.randomUUID()}`;
       jobs.set(chatJobId, { jobId: chatJobId, status: "running", elapsedSec: 0, lastHeartbeat: Date.now() });
-      const reply = await streamOllamaWithRecovery(chatJobId, model, `Question: ${prompt}`, "You are AMRORO AI.", makeChatOptions(seed, speedMode), "CHAT");
+      const chatPrompt = [
+        `User message: ${prompt}`,
+        "Respond concisely as AMRORO, your Roblox Studio AI assistant for Luau scripts, parts, modules, GUIs, VFX, and SFX.",
+      ].join("\n");
+      const rawReply = await streamOllamaWithRecovery(
+        chatJobId,
+        model,
+        chatPrompt,
+        AMRORO_SYSTEM_PROMPT,
+        makeChatOptions(seed, speedMode),
+        "CHAT",
+        null,
+        "",
+        false
+      );
       jobs.delete(chatJobId);
-      return res.json({ ok: true, variationSeed: seed, response: { message: reply.trim() || "Ready." } });
+      const reply = enforceAmroroIdentity(rawReply) || "I am AMRORO, your Roblox Studio AI assistant.";
+      emitLog("CHAT", `AMRORO: ${reply}`);
+      return res.json({ ok: true, variationSeed: seed, response: { message: reply } });
     } catch (err) {
+      emitLog("ERR", err.message);
       return res.status(500).json({ ok: false, error: err.message });
     }
   }
@@ -956,7 +984,7 @@ app.post("/generate", async (req, res) => {
   const job = {
     jobId,
     status: "running",
-    statusText: `Step 1/2: AI Layout (${rigType}) — 0.0s`,
+    statusText: `Step 1/2: AMRORO Layout (${rigType}) — 0.0s`,
     steps: ["layout", "scripts", "validate"],
     completedSteps: 1,
     elapsedSec: 0,
@@ -973,7 +1001,7 @@ app.post("/generate", async (req, res) => {
     meta: { prompt, model, rigType, speedMode, seed, scriptCount, action, targetLines, previousBuild },
   };
   jobs.set(jobId, job);
-  emitLog("GEN", `action=${action} model=${model} rig=${rigType} targetLines=${targetLines}`, jobId);
+  emitLog("GEN", `Prompt: ${prompt} (${rigType}, ${action})`, jobId);
   persistStateNow();
   runJobPipeline(jobId);
   res.json({ ok: true, jobId, variationSeed: seed, rigType, action, scriptCount, targetLines });
@@ -990,20 +1018,4 @@ process.on("uncaughtException", (err) => {
 });
 
 process.on("unhandledRejection", (err) => {
-  emitLog("FATAL", `unhandledRejection: ${err && err.stack ? err.stack : err}`);
-});
-
-process.on("SIGINT", () => {
-  for (const id of jobControllers.keys()) abortActiveOllama(id);
-  persistStateNow();
-  process.exit(0);
-});
-
-const server = app.listen(PORT, "127.0.0.1", () => {
-  emitLog("SERVER", `AMRORO AI Pro Server running on http://127.0.0.1:${PORT}`);
-  emitLog("SERVER", `State file: ${STATE_FILE} | Loaded jobs: ${jobs.size}`);
-});
-
-server.on("error", (err) => {
-  emitLog("SERVER ERROR", `${err.code || ""} ${err.message}`);
-});
+  emitLog("
