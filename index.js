@@ -3,22 +3,29 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const net = require("net");
+const { EventEmitter } = require("events");
 const { execFile } = require("child_process");
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "4mb" }));
 
 const PORT = Number(process.env.PORT || 3000);
 const OLLAMA_URL = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 const PIN = process.env.AMRORO_PIN || "1234";
 const REQUIRE_INTERNET = process.env.REQUIRE_INTERNET !== "0";
 const SAVE_SCRIPTS_TO_DISK = process.env.SAVE_SCRIPTS_TO_DISK === "1";
-const OLLAMA_REQ_TIMEOUT_MS = Number(process.env.OLLAMA_REQ_TIMEOUT_MS || 180000);
+const OLLAMA_REQ_TIMEOUT_MS = Number(process.env.OLLAMA_REQ_TIMEOUT_MS || 240000);
+const ECHO_FULL_CODE_TO_CMD = process.env.ECHO_FULL_CODE_TO_CMD !== "0";
 
 const STATE_FILE = path.join(__dirname, "amroro-state.json");
 const BACKUP_STATE_FILE = `${STATE_FILE}.bak`;
 const GENERATED_DIR = path.join(__dirname, "generated_scripts");
 const MAX_LINES_PER_SCRIPT = 1000;
+const MAX_LOG_BUFFER = 1500;
+
+const logBus = new EventEmitter();
+logBus.setMaxListeners(200);
+const liveLogBuffer = [];
 
 const MODEL_SCRIPT_LIMITS = {
   "qwen2.5-coder:1.5b": { min: 1, max: 3, defaultCount: 2 },
@@ -50,10 +57,27 @@ let savedSettings = {
 };
 
 let lastOnline = true;
+let consecutiveNetFails = 0;
+let lastVpnSignature = "";
 
-function log(tag, msg) {
+function emitLog(tag, msg, jobId = null) {
   const ts = new Date().toTimeString().slice(0, 8);
-  console.log(`[${ts}] [${tag}] ${msg}`);
+  const entry = { ts, tag, msg, jobId, at: Date.now() };
+  liveLogBuffer.push(entry);
+  if (liveLogBuffer.length > MAX_LOG_BUFFER) liveLogBuffer.shift();
+  const line = `[${ts}] [${tag}]${jobId ? `[${jobId.slice(0, 10)}]` : ""} ${msg}`;
+  process.stdout.write(`${line}\n`);
+  logBus.emit("log", entry);
+}
+
+function streamCodeToCmd(label, chunkText, jobId) {
+  if (!ECHO_FULL_CODE_TO_CMD || !chunkText) return;
+  const ts = new Date().toTimeString().slice(0, 8);
+  const entry = { ts, tag: "CODE", msg: chunkText, jobId, label, at: Date.now() };
+  liveLogBuffer.push(entry);
+  if (liveLogBuffer.length > MAX_LOG_BUFFER) liveLogBuffer.shift();
+  process.stdout.write(chunkText);
+  logBus.emit("log", entry);
 }
 
 function showWindowsNotification(title, message) {
@@ -71,8 +95,7 @@ function showWindowsNotification(title, message) {
   execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], () => {});
 }
 
-function checkInternetOnce(timeoutMs = 900) {
-  if (!REQUIRE_INTERNET) return Promise.resolve(true);
+function probeTcp(host, port, timeoutMs = 1400) {
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let done = false;
@@ -86,8 +109,27 @@ function checkInternetOnce(timeoutMs = 900) {
     socket.once("connect", () => finish(true));
     socket.once("timeout", () => finish(false));
     socket.once("error", () => finish(false));
-    socket.connect(53, "1.1.1.1");
+    socket.connect(port, host);
   });
+}
+
+// VPN-safe check: probes multiple endpoints so a single Germany->Netherlands route hop
+// does not falsely mark the internet as dead.
+async function checkInternetVpnSafe() {
+  if (!REQUIRE_INTERNET) return { ok: true, sig: "local-only" };
+  const targets = [
+    ["1.1.1.1", 53],
+    ["8.8.8.8", 53],
+    ["9.9.9.9", 53],
+  ];
+  const results = await Promise.all(targets.map(([h, p]) => probeTcp(h, p, 1400)));
+  const hits = results.filter(Boolean).length;
+  const sig = results.map((r) => (r ? "1" : "0")).join("");
+  if (lastVpnSignature && sig !== lastVpnSignature && hits > 0) {
+    emitLog("VPN", `Route/endpoint signature changed (${lastVpnSignature} -> ${sig}), keeping session alive`);
+  }
+  lastVpnSignature = sig;
+  return { ok: hits >= 1, sig };
 }
 
 let saveTimer = null;
@@ -123,7 +165,7 @@ function persistStateNow() {
         status: j.status === "running" ? "paused_net" : j.status,
         pausedReason:
           j.status === "running"
-            ? "Held for resume (internet or Studio interrupted)"
+            ? "Held for resume (link/restart; progress preserved)"
             : j.pausedReason || null,
       };
     }
@@ -138,7 +180,7 @@ function persistStateNow() {
     try { writeFileWithRetry(BACKUP_STATE_FILE, json, 2); } catch (_) {}
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
   } catch (err) {
-    console.error(`[STATE] Save failed: ${err.message}`);
+    emitLog("STATE", `Save failed: ${err.message}`);
   } finally {
     isWritingState = false;
     if (pendingForcedSave) {
@@ -158,7 +200,7 @@ function schedulePersist(force = false) {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     persistStateNow();
-  }, 2000);
+  }, 1500);
 }
 
 function loadPersistedState() {
@@ -167,7 +209,13 @@ function loadPersistedState() {
     try {
       const raw = JSON.parse(fs.readFileSync(file, "utf8"));
       if (raw.settings && typeof raw.settings === "object") {
-        savedSettings = { ...savedSettings, ...raw.settings };
+        savedSettings = {
+          ...savedSettings,
+          ...raw.settings,
+          chatHistory: Array.isArray(raw.settings.chatHistory) ? raw.settings.chatHistory : savedSettings.chatHistory,
+          buildHistory: Array.isArray(raw.settings.buildHistory) ? raw.settings.buildHistory : savedSettings.buildHistory,
+          questionHistory: Array.isArray(raw.settings.questionHistory) ? raw.settings.questionHistory : savedSettings.questionHistory,
+        };
       }
       if (raw.jobs && typeof raw.jobs === "object") {
         for (const [id, j] of Object.entries(raw.jobs)) {
@@ -183,7 +231,7 @@ function loadPersistedState() {
       }
       return;
     } catch (err) {
-      console.error(`[STATE] Load failed for ${path.basename(file)}: ${err.message}`);
+      emitLog("STATE", `Load failed for ${path.basename(file)}: ${err.message}`);
     }
   }
 }
@@ -199,9 +247,9 @@ function dumpScriptsToDisk(jobId, scripts) {
       const safeName = String(s.name || "Script").replace(/[^a-zA-Z0-9_-]/g, "_");
       fs.writeFileSync(path.join(dir, `${safeName}.luau`), s.code || "", "utf8");
     }
-    log("DISK", `Saved ${scripts.length} scripts to ${dir}`);
+    emitLog("DISK", `Saved ${scripts.length} scripts to ${dir}`, jobId);
   } catch (err) {
-    log("DISK", `Save failed: ${err.message}`);
+    emitLog("DISK", `Save failed: ${err.message}`, jobId);
   }
 }
 
@@ -371,25 +419,32 @@ async function waitForLinkAndOllama(jobId) {
     const job = jobs.get(jobId);
     if (!job || job.status === "cancelled") throw new Error("Job cancelled");
 
-    const netOk = await checkInternetOnce(900);
-    let ollamaOk = false;
-    let ollamaErr = "";
-    if (netOk || !REQUIRE_INTERNET) {
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 2000);
-        const r = await fetch(`${OLLAMA_URL}/api/tags`, { signal: ctrl.signal });
-        clearTimeout(timer);
-        ollamaOk = r.ok;
-        if (!r.ok) ollamaErr = `HTTP ${r.status}`;
-      } catch (e) {
-        ollamaErr = e && e.message ? e.message : "unreachable";
-      }
+    const net = await checkInternetVpnSafe();
+    if (net.ok) {
+      consecutiveNetFails = 0;
+    } else {
+      consecutiveNetFails += 1;
     }
 
-    if ((!REQUIRE_INTERNET || netOk) && ollamaOk) {
+    // Require 3 consecutive failed probes (~4.5s) before holding, so VPN hops never wipe progress.
+    const netDead = REQUIRE_INTERNET && consecutiveNetFails >= 3;
+    let ollamaOk = false;
+    let ollamaErr = "";
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      const r = await fetch(`${OLLAMA_URL}/api/tags`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      ollamaOk = r.ok;
+      if (!r.ok) ollamaErr = `HTTP ${r.status}`;
+    } catch (e) {
+      ollamaErr = e && e.message ? e.message : "unreachable";
+    }
+
+    if (!netDead && ollamaOk) {
       if (lastOnline === false) {
         lastOnline = true;
+        emitLog("RESUME", `Link back; continuing from ${Number(job.elapsedSec || 0).toFixed(1)}s`, jobId);
         showWindowsNotification("AMRORO AI — Resuming", `Continuing from ${Number(job.elapsedSec || 0).toFixed(1)}s`);
       }
       return;
@@ -400,8 +455,8 @@ async function waitForLinkAndOllama(jobId) {
       notified = false;
     }
     job.status = "paused_net";
-    job.pausedReason = !netOk
-      ? `Held at ${Number(job.elapsedSec || 0).toFixed(1)}s (waiting for internet)`
+    job.pausedReason = netDead
+      ? `Held at ${Number(job.elapsedSec || 0).toFixed(1)}s (waiting for internet after VPN hop)`
       : `Held at ${Number(job.elapsedSec || 0).toFixed(1)}s (Ollama ${ollamaErr || "offline"})`;
     job.statusText = `Holding at ${Number(job.elapsedSec || 0).toFixed(1)}s — ${job.pausedReason}`;
     schedulePersist(true);
@@ -410,7 +465,7 @@ async function waitForLinkAndOllama(jobId) {
     if (!notified || now - lastWaitLog > 10000) {
       notified = true;
       lastWaitLog = now;
-      log("WAIT", `${job.jobId}: ${job.pausedReason}`);
+      emitLog("WAIT", job.pausedReason, jobId);
       showWindowsNotification("AMRORO AI — Holding", `Saved at ${Number(job.elapsedSec || 0).toFixed(1)}s.`);
     }
     await new Promise((r) => setTimeout(r, 1500));
@@ -440,24 +495,19 @@ async function streamOllamaWithRecovery(jobId, model, prompt, system, options, l
 
     const ctrl = new AbortController();
     jobControllers.set(jobId, ctrl);
-    log("OLLAMA", `${label} start (model=${chosenModel}, timeout=${Math.round(OLLAMA_REQ_TIMEOUT_MS / 1000)}s)`);
+    emitLog("OLLAMA", `${label} start (model=${chosenModel}, timeout=${Math.round(OLLAMA_REQ_TIMEOUT_MS / 1000)}s)`, jobId);
 
     let lastChunkAt = Date.now();
     const stallTimer = setInterval(() => {
       const idleSec = ((Date.now() - lastChunkAt) / 1000).toFixed(0);
       if (Date.now() - lastChunkAt >= 15000) {
-        log("OLLAMA", `${label} still loading/thinking (${idleSec}s since last token)...`);
+        emitLog("OLLAMA", `${label} still loading/thinking (${idleSec}s since last token)...`, jobId);
       }
       if (Date.now() - lastChunkAt >= OLLAMA_REQ_TIMEOUT_MS) {
-        log("OLLAMA", `${label} timed out after ${idleSec}s; aborting pass`);
+        emitLog("OLLAMA", `${label} timed out after ${idleSec}s; aborting pass`, jobId);
         abortActiveOllama(jobId);
       }
     }, 5000);
-
-    const netWatch = setInterval(async () => {
-      const ok = await checkInternetOnce(850);
-      if (!ok && REQUIRE_INTERNET) abortActiveOllama(jobId);
-    }, 3000);
 
     try {
       const res = await fetch(`${OLLAMA_URL}/api/generate`, {
@@ -500,29 +550,26 @@ async function streamOllamaWithRecovery(jobId, model, prompt, system, options, l
           if (chunk.response) {
             partialSoFar += chunk.response;
             totalTokens += 1;
-            if (totalTokens % 25 === 0) log("STREAM", `${label}: ${totalTokens} tokens`);
+            streamCodeToCmd(label, chunk.response, jobId);
             if (onProgress && totalTokens % 10 === 0) onProgress(totalTokens, partialSoFar);
           }
           if (chunk.done) {
             clearInterval(stallTimer);
-            clearInterval(netWatch);
             jobControllers.delete(jobId);
-            log("OLLAMA", `${label} done (${totalTokens} tokens)`);
+            emitLog("OLLAMA", `\n${label} done (${totalTokens} tokens)`, jobId);
             return partialSoFar;
           }
         }
       }
       clearInterval(stallTimer);
-      clearInterval(netWatch);
       jobControllers.delete(jobId);
       return partialSoFar;
     } catch (err) {
       clearInterval(stallTimer);
-      clearInterval(netWatch);
       jobControllers.delete(jobId);
       const j = jobs.get(jobId);
       if (!j || j.status === "cancelled") throw new Error("Job cancelled");
-      log("OLLAMA", `${label} retry after: ${err.message}`);
+      emitLog("OLLAMA", `${label} retry after: ${err.message} (draft kept: ${countLines(partialSoFar)} lines)`, jobId);
       j.status = "paused_net";
       j.draftCurrent = partialSoFar;
       j.statusText = `Holding at ${Number(j.elapsedSec || 0).toFixed(1)}s — ${err.message}`;
@@ -562,7 +609,7 @@ async function generateScriptUpToTargetLines(jobId, model, prompt, system, optio
     if (!cleaned) break;
     code = passes === 1 ? cleaned : `${code}\n${cleaned}`;
     code = dedupeRepeatedLines(code);
-    log("SCRIPT", `${label} pass ${passes}: ${countLines(code)}/${targetLines} lines`);
+    emitLog("SCRIPT", `${label} pass ${passes}: ${countLines(code)}/${targetLines} lines`, jobId);
     if (countLines(code) >= targetLines) break;
   }
 
@@ -760,7 +807,7 @@ function runJobPipeline(jobId) {
         ...(savedSettings.buildHistory || []),
       ].slice(0, 15);
       persistStateNow();
-      log("DONE", `Job ${jobId} finished in ${job.elapsedSec.toFixed(1)}s (${totalLines} lines)`);
+      emitLog("DONE", `Finished in ${job.elapsedSec.toFixed(1)}s (${totalLines} lines)`, jobId);
       showWindowsNotification("AMRORO AI — Finished", `Completed in ${job.elapsedSec.toFixed(1)}s (${totalLines} lines)!`);
     } catch (err) {
       const cur = jobs.get(jobId);
@@ -769,7 +816,7 @@ function runJobPipeline(jobId) {
       cur.error = err.message;
       cur.statusText = `${cur.status} at ${cur.elapsedSec.toFixed(1)}s`;
       persistStateNow();
-      log("ERR", `Job ${jobId}: ${err.message}`);
+      emitLog("ERR", err.message, jobId);
     } finally {
       clearInterval(ticker);
       jobControllers.delete(jobId);
@@ -777,13 +824,42 @@ function runJobPipeline(jobId) {
   })();
 }
 
+// Live NDJSON output stream (supports ?jobId=... and ?since=timestamp)
+app.get("/logs", (req, res) => {
+  res.writeHead(200, {
+    "Content-Type": "application/x-ndjson; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  const since = Number(req.query.since || 0);
+  const jobFilter = req.query.jobId ? String(req.query.jobId) : null;
+  for (const entry of liveLogBuffer) {
+    if (entry.at >= since && (!jobFilter || entry.jobId === jobFilter)) {
+      res.write(`${JSON.stringify(entry)}\n`);
+    }
+  }
+  const onLog = (entry) => {
+    if (jobFilter && entry.jobId !== jobFilter) return;
+    try { res.write(`${JSON.stringify(entry)}\n`); } catch (_) {}
+  };
+  logBus.on("log", onLog);
+  const hb = setInterval(() => {
+    try { res.write(`${JSON.stringify({ type: "ping", at: Date.now() })}\n`); } catch (_) {}
+  }, 10000);
+  req.on("close", () => {
+    clearInterval(hb);
+    logBus.off("log", onLog);
+  });
+});
+
 app.get("/health", async (_req, res) => {
   let ollamaOk = false;
   try {
     const r = await fetch(`${OLLAMA_URL}/api/tags`);
     ollamaOk = r.ok;
   } catch (_) {}
-  res.json({ ok: true, ollamaOk, port: PORT, jobs: jobs.size });
+  const net = await checkInternetVpnSafe();
+  res.json({ ok: true, ollamaOk, internetOk: net.ok, port: PORT, jobs: jobs.size });
 });
 
 app.get("/state", (_req, res) => res.json({ ok: true, settings: savedSettings }));
@@ -792,7 +868,13 @@ app.post("/state", (req, res) => {
   const body = req.body || {};
   if (body.pin && String(body.pin) !== PIN) return res.status(401).json({ ok: false, error: "Invalid PIN" });
   const incoming = body.settings && typeof body.settings === "object" ? body.settings : body;
-  savedSettings = { ...savedSettings, ...incoming };
+  savedSettings = {
+    ...savedSettings,
+    ...incoming,
+    chatHistory: Array.isArray(incoming.chatHistory) ? incoming.chatHistory : savedSettings.chatHistory,
+    buildHistory: Array.isArray(incoming.buildHistory) ? incoming.buildHistory : savedSettings.buildHistory,
+    lastPrompt: incoming.lastPrompt !== undefined ? incoming.lastPrompt : savedSettings.lastPrompt,
+  };
   schedulePersist(true);
   res.json({ ok: true, settings: savedSettings });
 });
@@ -835,7 +917,7 @@ app.post("/scan-game", (req, res) => {
 
 app.post("/generate", async (req, res) => {
   const body = req.body || {};
-  if (body.pin && String(req.body.pin) !== PIN) return res.status(401).json({ ok: false, error: "Invalid PIN" });
+  if (body.pin && String(body.pin) !== PIN) return res.status(401).json({ ok: false, error: "Invalid PIN" });
 
   const prompt = String(body.prompt || "");
   const model = body.model || savedSettings.localModel || "qwen2.5-coder:1.5b";
@@ -847,8 +929,6 @@ app.post("/generate", async (req, res) => {
   const targetLines = Math.min(MAX_LINES_PER_SCRIPT, Math.max(150, Number(body.targetLines) || (action === "upgrade" ? 1000 : 600)));
   const previousBuild = action === "upgrade" ? (savedSettings.buildHistory?.[0]?.payload || null) : null;
 
-  log("GEN", `action=${action} model=${model} rig=${rigType} targetLines=${targetLines}`);
-
   savedSettings = {
     ...savedSettings,
     providerMode: body.mode || savedSettings.providerMode,
@@ -856,7 +936,7 @@ app.post("/generate", async (req, res) => {
     speedMode,
     multiScriptCount: scriptCount,
     lastPrompt: prompt || savedSettings.lastPrompt,
-    chatHistory: Array.isArray(body.history) ? body.history : savedSettings.chatHistory,
+    chatHistory: Array.isArray(body.history) && body.history.length > 0 ? body.history : savedSettings.chatHistory,
   };
   schedulePersist(true);
 
@@ -893,6 +973,7 @@ app.post("/generate", async (req, res) => {
     meta: { prompt, model, rigType, speedMode, seed, scriptCount, action, targetLines, previousBuild },
   };
   jobs.set(jobId, job);
+  emitLog("GEN", `action=${action} model=${model} rig=${rigType} targetLines=${targetLines}`, jobId);
   persistStateNow();
   runJobPipeline(jobId);
   res.json({ ok: true, jobId, variationSeed: seed, rigType, action, scriptCount, targetLines });
@@ -905,11 +986,11 @@ app.get("/status/:jobId", (req, res) => {
 });
 
 process.on("uncaughtException", (err) => {
-  console.error(`[FATAL] uncaughtException: ${err && err.stack ? err.stack : err}`);
+  emitLog("FATAL", `uncaughtException: ${err && err.stack ? err.stack : err}`);
 });
 
 process.on("unhandledRejection", (err) => {
-  console.error(`[FATAL] unhandledRejection: ${err && err.stack ? err.stack : err}`);
+  emitLog("FATAL", `unhandledRejection: ${err && err.stack ? err.stack : err}`);
 });
 
 process.on("SIGINT", () => {
@@ -919,10 +1000,10 @@ process.on("SIGINT", () => {
 });
 
 const server = app.listen(PORT, "127.0.0.1", () => {
-  log("SERVER", `AMRORO AI Pro Server running on http://127.0.0.1:${PORT}`);
-  log("SERVER", `State file: ${STATE_FILE} | Loaded jobs: ${jobs.size}`);
+  emitLog("SERVER", `AMRORO AI Pro Server running on http://127.0.0.1:${PORT}`);
+  emitLog("SERVER", `State file: ${STATE_FILE} | Loaded jobs: ${jobs.size}`);
 });
 
 server.on("error", (err) => {
-  console.error(`[SERVER ERROR] ${err.code || ""} ${err.message}`);
+  emitLog("SERVER ERROR", `${err.code || ""} ${err.message}`);
 });
